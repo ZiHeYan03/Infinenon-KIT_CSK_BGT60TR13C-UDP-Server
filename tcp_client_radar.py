@@ -5,6 +5,8 @@ import time
 import sys
 import json
 import struct
+import matplotlib.pyplot as plt
+import dsp_pipeline
 
 BUFFER_SIZE = 50000
 
@@ -63,6 +65,13 @@ def tcp_client_radar(server_ip, server_port):
     print("Start radar device with data transmission enabled")
     s.sendall('{"radar_transmission":"enable"}'.encode())
     
+    # Initialize Live Plotting
+    print("Initializing Live 3D Plot...")
+    plt.ion()
+    fig = plt.figure(figsize=(10, 8))
+    ax = fig.add_subplot(111, projection='3d')
+    plt.show()
+    
     with open("radar_data.json", "a") as f:
         while True:
             try:
@@ -86,18 +95,47 @@ def tcp_client_radar(server_ip, server_port):
                 num_samples = payload_length // 2
                 samples = list(struct.unpack(f'<{num_samples}H', payload))
                 
+                # Write to log file
                 packet_data = {
                         "timestamp": time.time(),
                         "frame_number": frame_number,
                         "data": samples
                 }
                 f.write(json.dumps(packet_data) + "\n")
+                
+                # Run Live DSP Pipeline
+                if num_samples == (128 * 32 * 3): # Verify proper frame size
+                    targets = dsp_pipeline.process_radar_frame(samples, frame_number)
+                    
+                    # Update Live GUI
+                    ax.clear()
+                    ax.set_xlim([-15, 15])
+                    ax.set_ylim([0, 20])
+                    ax.set_zlim([-15, 15])
+                    ax.set_xlabel('X (m) - Left/Right')
+                    ax.set_ylabel('Y (m) - Distance Away')
+                    ax.set_zlabel('Z (m) - Up/Down')
+                    ax.set_title(f"LIVE Radar 3D Point Cloud - Frame {frame_number} | {len(targets)} Targets")
+                    
+                    if targets:
+                        xs = [t['x'] for t in targets]
+                        ys = [t['y'] for t in targets]
+                        zs = [t['z'] for t in targets]
+                        velocities = [t['velocity_m_s'] for t in targets]
+                        # Plot targets with velocity coloring
+                        ax.scatter(xs, ys, zs, c=velocities, cmap='coolwarm', vmin=-15, vmax=15, s=60, edgecolors='black')
+                        
+                    plt.pause(0.001) # Update window
 
             except KeyboardInterrupt:
                 break
             except Exception as e:
                 print(f"Error receiving data: {e}")
                 break
+                
+    # Close gracefully
+    plt.ioff()
+    plt.close()
 
 if __name__ == '__main__':
     parser = optparse.OptionParser()
