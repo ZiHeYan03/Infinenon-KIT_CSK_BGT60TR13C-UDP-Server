@@ -4,6 +4,7 @@ import optparse
 import time
 import sys
 import json
+import struct
 
 BUFFER_SIZE = 50000
 
@@ -81,10 +82,14 @@ def tcp_client_radar(server_ip, server_port):
                 
                 print(f"Received complete data frame number: {frame_number} (length {payload_length})")
                 
+                # Unpack 16-bit little-endian samples from the byte payload
+                num_samples = payload_length // 2
+                samples = list(struct.unpack(f'<{num_samples}H', payload))
+                
                 packet_data = {
                         "timestamp": time.time(),
                         "frame_number": frame_number,
-                        "data": list(payload)
+                        "data": samples
                 }
                 f.write(json.dumps(packet_data) + "\n")
 
