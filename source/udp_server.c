@@ -65,11 +65,9 @@
 /*******************************************************************************
 * Function Prototypes
 ********************************************************************************/
-static cy_rslt_t start_wifi_ap(void);
-static cy_rslt_t create_tcp_server_socket(void);
-static cy_rslt_t tcp_receive_handler(cy_socket_t socket_handle, void *arg);
-static cy_rslt_t tcp_connect_request_handler(cy_socket_t socket_handle, void *arg);
-static cy_rslt_t tcp_disconnect_handler(cy_socket_t socket_handle, void *arg);
+static cy_rslt_t connect_to_wifi_ap(void);
+static cy_rslt_t create_udp_server_socket(void);
+static cy_rslt_t udp_server_recv_handler(cy_socket_t socket_handle, void *arg);
 
 /*******************************************************************************
 * Global Variables
@@ -77,7 +75,6 @@ static cy_rslt_t tcp_disconnect_handler(cy_socket_t socket_handle, void *arg);
 /* Secure socket variables. */
 cy_socket_sockaddr_t udp_server_addr, peer_addr;
 cy_socket_t server_radar_data;
-cy_socket_t active_tcp_client = CY_SOCKET_INVALID_HANDLE;
 
 /* Semaphore used to protect message payload */
 SemaphoreHandle_t sem_udp_payload = NULL;
@@ -119,10 +116,10 @@ void udp_server_task(void *arg)
         CY_ASSERT(0);
     }
 
-    /* Start Wi-Fi AP */
-    if(start_wifi_ap() != CY_RSLT_SUCCESS )
+    /* Connect to Wi-Fi AP */
+    if(connect_to_wifi_ap() != CY_RSLT_SUCCESS )
     {
-        printf("\n Failed to start Wi-Fi AP.\n");
+        printf("\n Failed to connect to Wi-Fi AP.\n");
         CY_ASSERT(0);
     }
 
@@ -135,7 +132,7 @@ void udp_server_task(void *arg)
     }
 
     /* Create UDP Server*/
-    result = create_tcp_server_socket();
+    result = create_udp_server_socket();
     if (result != CY_RSLT_SUCCESS)
     {
         printf("UDP Server Socket creation failed. Error: %"PRIu32"\n", result);
@@ -173,28 +170,41 @@ void udp_server_task(void *arg)
             {
                 case RADAR_DATA_COMMAND:
                 {
-                    uint8_t static_header[9];
-                    uint32_t payload_length = msg->length - 6;
+                    const uint32_t MAX_CHUNK_PAYLOAD = 1000;
+                    uint32_t payload_length = msg->length - 6; // length of just the radar samples
+                    uint8_t total_chunks = (payload_length + MAX_CHUNK_PAYLOAD - 1) / MAX_CHUNK_PAYLOAD;
                     
-                    static_header[0] = RADAR_DATA_COMMAND;
-                    static_header[1] = (payload_length) & 0xFF;
-                    static_header[2] = (payload_length >> 8) & 0xFF;
-                    static_header[3] = (payload_length >> 16) & 0xFF;
-                    static_header[4] = (payload_length >> 24) & 0xFF;
-                    static_header[5] = msg->data[2]; // frame_num 0
-                    static_header[6] = msg->data[3]; // frame_num 1
-                    static_header[7] = msg->data[4]; // frame_num 2
-                    static_header[8] = msg->data[5]; // frame_num 3
+                    uint8_t buffer_chunk[MAX_CHUNK_PAYLOAD + 8]; 
+                    
+                    for (uint8_t chunk_idx = 0; chunk_idx < total_chunks; chunk_idx++) {
+                        // Header structure for chunk: [CMD, CHUNK_IDX, FRAME_NUM(4), TOTAL_CHUNKS, DUMMY]
+                        buffer_chunk[0] = RADAR_DATA_COMMAND;
+                        buffer_chunk[1] = chunk_idx;
+                        buffer_chunk[2] = msg->data[2]; // frame_num 0
+                        buffer_chunk[3] = msg->data[3]; // frame_num 1
+                        buffer_chunk[4] = msg->data[4]; // frame_num 2
+                        buffer_chunk[5] = msg->data[5]; // frame_num 3
+                        buffer_chunk[6] = total_chunks;
+                        buffer_chunk[7] = 0xFF; // DUMMY_BYTE
 
-                    if (active_tcp_client != CY_SOCKET_INVALID_HANDLE) {
-                        uint32_t bytes_sent = 0;
-                        result = cy_socket_send(active_tcp_client, static_header, 9, CY_SOCKET_FLAGS_NONE, &bytes_sent);
-                        if (result == CY_RSLT_SUCCESS) {
-                            result = cy_socket_send(active_tcp_client, &msg->data[6], payload_length, CY_SOCKET_FLAGS_NONE, &bytes_sent);
+                        uint32_t chunk_offset = chunk_idx * MAX_CHUNK_PAYLOAD;
+                        uint32_t bytes_to_copy = MAX_CHUNK_PAYLOAD;
+                        if (chunk_offset + MAX_CHUNK_PAYLOAD > payload_length) {
+                            bytes_to_copy = payload_length - chunk_offset;
+                        }
+
+                        // Copy radar samples payload into chunk
+                        memcpy(&buffer_chunk[8], &msg->data[6 + chunk_offset], bytes_to_copy);
+
+                        result = cy_socket_sendto(server_radar_data, buffer_chunk, bytes_to_copy + 8, CY_SOCKET_FLAGS_NONE,
+                                                 &peer_addr, sizeof(cy_socket_sockaddr_t), &bytes_sent);
+                        
+                        if(result != CY_RSLT_SUCCESS) {
+                            printf("Failed to send chunk %d to client. Error: %"PRIu32"\n", chunk_idx, result);
                         }
                     }
                     
-                    printf("Frame of %" PRIu32 " bytes sent to tcp client\n", msg->length);
+                    printf("Frame of %" PRIu32 " bytes sent as %d chunks to udp client\n", msg->length, total_chunks);
                     break;
                 }
             }
@@ -203,24 +213,31 @@ void udp_server_task(void *arg)
  }
 
 /*******************************************************************************
- * Function Name: start_wifi_ap()
+ * Function Name: connect_to_wifi_ap()
  *******************************************************************************
  * Summary:
- *  Starts a Wi-Fi Access Point using the user-configured credentials.
+ *  Connects to Wi-Fi AP using the user-configured credentials, retries up to a
+ *  configured number of times until the connection succeeds.
  *
  * Return:
  *   error
  *******************************************************************************/
-cy_rslt_t start_wifi_ap(void)
+cy_rslt_t connect_to_wifi_ap(void)
 {
     cy_rslt_t result;
 
+    /* Variables used by Wi-Fi connection manager. */
+    cy_wcm_connect_params_t wifi_conn_param;
+
     cy_wcm_config_t wifi_config = {
-            .interface = CY_WCM_INTERFACE_TYPE_AP
+            .interface = CY_WCM_INTERFACE_TYPE_STA
     };
 
-    cy_wcm_ap_config_t ap_config;
     cy_wcm_ip_address_t ip_address;
+
+    /* Variable to track the number of connection retries to the Wi-Fi AP specified
+     * by WIFI_SSID macro */
+    int conn_retries = 0;
 
     /* Initialize Wi-Fi connection manager. */
     result = cy_wcm_init(&wifi_config);
@@ -230,29 +247,24 @@ cy_rslt_t start_wifi_ap(void)
         printf("Wi-Fi Connection Manager initialization failed!\n");
         return result;
     }
-    printf("Wi-Fi Connection Manager initialized for AP mode.\n");
+    printf("Wi-Fi Connection Manager initialized. \n");
 
-    /* Set the Wi-Fi AP SSID, password and security type. */
-    memset(&ap_config, 0, sizeof(cy_wcm_ap_config_t));
-    memcpy(ap_config.ap_credentials.SSID, WIFI_SSID, sizeof(WIFI_SSID));
-    memcpy(ap_config.ap_credentials.password, WIFI_PASSWORD, sizeof(WIFI_PASSWORD));
-    ap_config.ap_credentials.security = WIFI_SECURITY;
-    ap_config.channel = 1;
+    /* Set the Wi-Fi SSID, password and security type. */
+    memset(&wifi_conn_param, 0, sizeof(cy_wcm_connect_params_t));
+    memcpy(wifi_conn_param.ap_credentials.SSID, WIFI_SSID, sizeof(WIFI_SSID));
+    memcpy(wifi_conn_param.ap_credentials.password, WIFI_PASSWORD, sizeof(WIFI_PASSWORD));
+    wifi_conn_param.ap_credentials.security = WIFI_SECURITY;
 
-    /* Set the IP address for the softAP */
-    cy_wcm_set_ap_ip_setting(&ap_config.ip_settings, "192.168.4.1", "255.255.255.0", "192.168.4.1", CY_WCM_IP_VER_V4);
-
-    /* Start the Wi-Fi AP. */
-    result = cy_wcm_start_ap(&ap_config);
-
-    if(result == CY_RSLT_SUCCESS)
+    /* Join the Wi-Fi AP. */
+    for(conn_retries = 0; conn_retries < MAX_WIFI_CONN_RETRIES; conn_retries++ )
     {
-        printf("Successfully started Wi-Fi Access Point '%s'.\n", ap_config.ap_credentials.SSID);
-        
-        result = cy_wcm_get_ip_addr(CY_WCM_INTERFACE_TYPE_AP, &ip_address);
-        if (result == CY_RSLT_SUCCESS)
+        result = cy_wcm_connect_ap(&wifi_conn_param, &ip_address);
+
+        if(result == CY_RSLT_SUCCESS)
         {
-            printf("AP IP Address: %d.%d.%d.%d\n", (uint8)ip_address.ip.v4,
+            printf("Successfully connected to Wi-Fi network '%s'.\n",
+                    wifi_conn_param.ap_credentials.SSID);
+            printf("IP Address Assigned: %d.%d.%d.%d\n", (uint8)ip_address.ip.v4,
                     (uint8)(ip_address.ip.v4 >> 8), (uint8)(ip_address.ip.v4 >> 16),
                     (uint8)(ip_address.ip.v4 >> 24));
 
@@ -260,23 +272,22 @@ cy_rslt_t start_wifi_ap(void)
             udp_server_addr.ip_address.ip.v4 = ip_address.ip.v4;
             udp_server_addr.ip_address.version = CY_SOCKET_IP_VER_V4;
             udp_server_addr.port = UDP_SERVER_PORT;
+            return result;
         }
-        else
-        {
-            printf("Failed to get AP IP address.\n");
-        }
-        
-        return result;
+
+        printf("Connection to Wi-Fi network failed with error code %d."
+                "Retrying in %d ms...\n", (int)result, WIFI_CONN_RETRY_INTERVAL_MS);
+        vTaskDelay(pdMS_TO_TICKS(WIFI_CONN_RETRY_INTERVAL_MS));
     }
 
-    printf("Failed to start Wi-Fi Access Point with error code %d.\n", (int)result);
+    /* Stop retrying after maximum retry attempts. */
+    printf("Exceeded maximum Wi-Fi connection attempts\n");
 
     return result;
 }
 
-
 /*******************************************************************************
- * Function Name: create_tcp_server_socket
+ * Function Name: create_udp_server_socket
  *******************************************************************************
  * Summary:
  *  Function to create a socket and set the socket options.
@@ -285,114 +296,84 @@ cy_rslt_t start_wifi_ap(void)
  *   error
  *
  *******************************************************************************/
-cy_rslt_t create_tcp_server_socket(void)
+cy_rslt_t create_udp_server_socket(void)
 {
     cy_rslt_t result;
 
     /* Variable used to set socket options. */
-    cy_socket_opt_callback_t connect_request_option = {
-            .callback = tcp_connect_request_handler,
+    cy_socket_opt_callback_t udp_recv_option = {
+            .callback = udp_server_recv_handler,
             .arg = NULL
     };
 
-    /* Create a TCP server socket. */
-    result = cy_socket_create(CY_SOCKET_DOMAIN_AF_INET, CY_SOCKET_TYPE_STREAM, CY_SOCKET_IPPROTO_TCP, &server_radar_data);
+    /* Create a UDP server socket. */
+    result = cy_socket_create(CY_SOCKET_DOMAIN_AF_INET, CY_SOCKET_TYPE_DGRAM, CY_SOCKET_IPPROTO_UDP, &server_radar_data);
     if (result != CY_RSLT_SUCCESS)
     {
         return result;
     }
 
-    /* Register the callback function to handle connections. */
+    /* Register the callback function to handle messages received from UDP client. */
     result = cy_socket_setsockopt(server_radar_data, CY_SOCKET_SOL_SOCKET,
-            CY_SOCKET_SO_CONNECT_REQUEST_CALLBACK,
-            &connect_request_option, sizeof(cy_socket_opt_callback_t));
+            CY_SOCKET_SO_RECEIVE_CALLBACK,
+            &udp_recv_option, sizeof(cy_socket_opt_callback_t));
     if (result != CY_RSLT_SUCCESS)
     {
         return result;
     }
 
-    /* Bind the TCP socket created to Server IP address and port. */
+    /* Bind the UDP socket created to Server IP address and port. */
     result = cy_socket_bind(server_radar_data, &udp_server_addr, sizeof(udp_server_addr));
     if (result == CY_RSLT_SUCCESS)
     {
          printf("Socket bound to port: %d\n", udp_server_addr.port);
     }
-    else
-    {
-        return result;
-    }
-
-    result = cy_socket_listen(server_radar_data, UDP_SERVER_MAX_PENDING_CONNECTIONS);
-    if (result == CY_RSLT_SUCCESS)
-    {
-         printf("Socket listening for connections\n");
-    }
 
     return result;
 }
 
-static cy_rslt_t tcp_connect_request_handler(cy_socket_t socket_handle, void *arg)
+/*******************************************************************************
+ * Function Name: udp_server_recv_handler
+ *******************************************************************************
+ * Summary:
+ *  Callback function to handle incoming  message from UDP client.
+ *
+ *  Parameters:
+ *  socket_handle : pointer to parameters passed to callback
+ *  arg : pointer to socket to read data from
+ *
+ *  Return:
+ *   error
+ *
+ *******************************************************************************/
+cy_rslt_t udp_server_recv_handler(cy_socket_t socket_handle, void *arg)
 {
     cy_rslt_t result;
-    cy_socket_t new_socket;
-    uint32_t peer_addr_len = sizeof(peer_addr);
 
-    result = cy_socket_accept(socket_handle, &peer_addr, &peer_addr_len, &new_socket);
-    if (result == CY_RSLT_SUCCESS) {
-        if (active_tcp_client != CY_SOCKET_INVALID_HANDLE) {
-            cy_socket_disconnect(active_tcp_client, 0);
-            cy_socket_delete(active_tcp_client);
-            active_tcp_client = CY_SOCKET_INVALID_HANDLE;
-        }
-
-        cy_socket_opt_callback_t recv_opt = {
-            .callback = tcp_receive_handler,
-            .arg = NULL
-        };
-        cy_socket_setsockopt(new_socket, CY_SOCKET_SOL_SOCKET, CY_SOCKET_SO_RECEIVE_CALLBACK, &recv_opt, sizeof(recv_opt));
-        
-        cy_socket_opt_callback_t disc_opt = {
-            .callback = tcp_disconnect_handler,
-            .arg = NULL
-        };
-        cy_socket_setsockopt(new_socket, CY_SOCKET_SOL_SOCKET, CY_SOCKET_SO_DISCONNECT_CALLBACK, &disc_opt, sizeof(disc_opt));
-
-        active_tcp_client = new_socket;
-        printf("New client connected\n");
-    }
-    return result;
-}
-
-static cy_rslt_t tcp_disconnect_handler(cy_socket_t socket_handle, void *arg)
-{
-    printf("Client disconnected\n");
-    cy_socket_disconnect(socket_handle, 0);
-    cy_socket_delete(socket_handle);
-    if (socket_handle == active_tcp_client) {
-        active_tcp_client = CY_SOCKET_INVALID_HANDLE;
-    }
-    return CY_RSLT_SUCCESS;
-}
-
-static cy_rslt_t tcp_receive_handler(cy_socket_t socket_handle, void *arg)
-{
-    cy_rslt_t result;
+    /* Variable to store the number of bytes received. */
     uint32_t bytes_received = 0;
 
     if (xSemaphoreTake(sem_udp_payload, portMAX_DELAY) == pdTRUE)
     {
-        result = cy_socket_recv(socket_handle, udp_msg_payload, MAX_UDP_RECV_BUFFER_SIZE, CY_SOCKET_FLAGS_NONE, &bytes_received);
-        if (result == CY_RSLT_SUCCESS && bytes_received > 0)
-        {
-            printf("message received %s\n", udp_msg_payload);
-            udp_msg_payload[bytes_received] = '\0';
-            xQueueSend( radar_config_queue, ( void * ) &sub_msg, ( TickType_t ) 0 );
-        }
-        else if (result != CY_RSLT_SUCCESS)
-        {
-            printf("Failed to receive message from client. Error: %lu\n", result);
-        }
+        /* Receive incoming message from UDP server. */
+        result = cy_socket_recvfrom(server_radar_data, udp_msg_payload, MAX_UDP_RECV_BUFFER_SIZE,
+                                    CY_SOCKET_FLAGS_NONE, &peer_addr, NULL,
+                                    &bytes_received);
+        printf("message received %s\n", udp_msg_payload);
+
+        udp_msg_payload[bytes_received] = '\0';
+
         xSemaphoreGive(sem_udp_payload);
+
+        if(result == CY_RSLT_SUCCESS)
+        {
+            xQueueSend( radar_config_queue, ( void * ) &sub_msg, ( TickType_t ) 0 );
+
+        }
+        else
+        {
+            printf("Failed to receive message from client. Error: %"PRIu32"\n", result);
+        }
     }
     else
     {
@@ -401,7 +382,6 @@ static cy_rslt_t tcp_receive_handler(cy_socket_t socket_handle, void *arg)
 
     return result;
 }
-
 
 
 /* [] END OF FILE */
